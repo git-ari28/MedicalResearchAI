@@ -5,10 +5,16 @@ from pydantic import ValidationError
 
 from llm_service import llm_service
 
-from tools.pubmed_tools import (
-    search_pubmed,
-    fetch_paper_details
-)
+# OLD APPROACH: Direct PubMed API calls
+# Keeping this for comparison and future reference.
+
+# from tools.pubmed_tools import (
+#     search_pubmed,
+#     fetch_paper_details
+# )
+
+# NEW APPROACH: Using MCP Client
+from tools.mcp_client import call_mcp_tool
 
 from schemas.research_schema import ToolDecision
 
@@ -27,8 +33,8 @@ class LiteratureAgent:
         prompt = f"""
 You are the research planning component of MediResearch AI.
 
-Your task is to convert the user's complete research
-question into a focused PubMed search query.
+Your task is to convert the user's research question
+into a focused PubMed search query.
 
 IMPORTANT RULES:
 
@@ -65,6 +71,10 @@ choose search_pubmed.
 If it does not require literature retrieval,
 choose final_answer.
 
+For final_answer, use:
+- query: ""
+- max_results: 0
+
 User question:
 {question}
 """
@@ -77,6 +87,7 @@ User question:
         print(response_text)
 
         # Extract JSON from LLM response
+
         match = re.search(
             r"\{.*\}",
             response_text,
@@ -89,6 +100,7 @@ User question:
             )
 
         # Validate JSON using Pydantic
+
         try:
 
             decision = ToolDecision.model_validate_json(
@@ -99,15 +111,30 @@ User question:
 
             raise ValueError(
                 f"Invalid tool decision: {error}"
+            ) from error
+
+        # Validate selected action
+
+        if decision.action not in [
+            "search_pubmed",
+            "final_answer"
+        ]:
+            raise ValueError(
+                f"Unsupported action: {decision.action}"
             )
 
-        # Validate search query
+        # Validate PubMed query
+
         if decision.action == "search_pubmed":
 
             if not decision.query.strip():
-
                 raise ValueError(
                     "PubMed search query cannot be empty."
+                )
+
+            if decision.max_results < 1:
+                raise ValueError(
+                    "max_results must be at least 1 for PubMed search."
                 )
 
         return decision
@@ -116,13 +143,44 @@ User question:
     # STEP 2: Search PubMed
     # -----------------------------------------
 
-    def search_research_papers(self, query, max_results):
+    # OLD APPROACH: Direct PubMed API integration
+    # The Literature Agent directly called Python functions.
 
-        print("\nSearching PubMed...")
+    # def search_research_papers(self, query, max_results):
 
-        paper_ids = search_pubmed(
-            query,
-            max_results=max_results
+    #     print("\nSearching PubMed directly...")
+
+    #     paper_ids = search_pubmed(
+    #         query,
+    #         max_results=max_results
+    #     )
+
+    #     if not paper_ids:
+    #         print("\nNo matching papers found.")
+    #         return []
+
+    #     papers = fetch_paper_details(paper_ids)
+
+    #     print("\nPapers retrieved:", len(papers))
+
+    #     return papers
+
+    # -----------------------------------------
+    # NEW APPROACH: Search PubMed through MCP
+    # -----------------------------------------
+
+    async def search_research_papers(self, query, max_results):
+
+        print("\nSearching PubMed through MCP...")
+
+        # MCP TOOL 1: Search PubMed
+
+        paper_ids = await call_mcp_tool(
+            "pubmed_search",
+            {
+                "query": query,
+                "max_results": max_results
+            }
         )
 
         if not paper_ids:
@@ -131,9 +189,24 @@ User question:
 
             return []
 
-        papers = fetch_paper_details(paper_ids)
+        print("\nPaper IDs retrieved:", len(paper_ids))
 
-        print("\nPapers retrieved:", len(papers))
+        # MCP TOOL 2: Fetch paper details
+
+        papers = await call_mcp_tool(
+            "pubmed_fetch_details",
+            {
+                "paper_ids": paper_ids
+            }
+        )
+
+        if not papers:
+
+            print("\nNo paper details retrieved.")
+
+            return []
+
+        print("\nResearch papers retrieved:", len(papers))
 
         return papers
 
@@ -148,12 +221,12 @@ User question:
         for paper in papers:
 
             research_context += f"""
-PMID: {paper['pmid']}
-Title: {paper['title']}
-Journal: {paper['journal']}
-Year: {paper['year']}
-DOI: {paper['doi']}
-Abstract: {paper['abstract']}
+PMID: {paper.get('pmid', 'Not available')}
+Title: {paper.get('title', 'Not available')}
+Journal: {paper.get('journal', 'Not available')}
+Year: {paper.get('year', 'Not available')}
+DOI: {paper.get('doi', 'Not available')}
+Abstract: {paper.get('abstract', 'Not available')}
 
 --------------------------------
 """
@@ -215,9 +288,9 @@ Prepare a clear and structured research summary.
     # STEP 5: Main agent execution
     # -----------------------------------------
 
-    def run(self, question):
+    async def run(self, question):
 
-        if not question.strip():
+        if not question or not question.strip():
 
             raise ValueError(
                 "Research question cannot be empty."
@@ -226,21 +299,24 @@ Prepare a clear and structured research summary.
         print("\nLiterature Agent is thinking...")
 
         # Ask LLM to select an action
+
         decision = self.decide_action(question)
 
         print("\nSelected action:", decision.action)
 
-        # Action 1: Normal LLM response
+        # ACTION 1: Normal LLM response
+
         if decision.action == "final_answer":
 
             result = self.llm.generate_response(question)
 
             return result["response"]
 
-        # Action 2: Search research papers
+        # ACTION 2: Search scientific literature
+
         if decision.action == "search_pubmed":
 
-            papers = self.search_research_papers(
+            papers = await self.search_research_papers(
                 decision.query,
                 decision.max_results
             )
@@ -254,6 +330,7 @@ Prepare a clear and structured research summary.
                 )
 
             # Generate research summary
+
             summary = self.summarize_research(
                 question,
                 papers
@@ -261,10 +338,56 @@ Prepare a clear and structured research summary.
 
             return summary
 
+    # -----------------------------------------
+    # STEP 6: Run agent and return papers too
+    # -----------------------------------------
+
+    async def run_with_papers(self, question):
+
+        if not question or not question.strip():
+
+            raise ValueError(
+                "Research question cannot be empty."
+            )
+
+        print("\nLiterature Agent is thinking...")
+
+        decision = self.decide_action(question)
+
+        if decision.action == "final_answer":
+
+            result = self.llm.generate_response(question)
+
+            return {
+                "papers": [],
+                "summary": result["response"]
+            }
+
+        papers = await self.search_research_papers(
+            decision.query,
+            decision.max_results
+        )
+
+        if not papers:
+
+            return {
+                "papers": [],
+                "summary": "No research papers found."
+            }
+
+        summary = self.summarize_research(
+            question,
+            papers
+        )
+
+        return {
+            "papers": papers,
+            "summary": summary
+        }
+
 
 # -----------------------------------------
 # Create reusable Literature Agent
 # -----------------------------------------
 
 literature_agent = LiteratureAgent()
-

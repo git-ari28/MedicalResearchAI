@@ -1,5 +1,6 @@
 
 from typing import Literal
+from typing import List
 from pydantic import BaseModel, Field
 
 
@@ -24,3 +25,24 @@ class ToolDecision(BaseModel):
     query: str = ""
 
     max_results: int = Field(default=5, ge=1, le=10)
+
+class StudyExtraction(BaseModel):
+
+    pmid: str
+
+    study_design: str = ""
+
+    objective: str = ""
+
+    population: str = ""
+
+    method: str = ""
+
+    findings: str = ""
+
+    limitations: str = ""
+
+
+class ExtractionResult(BaseModel):
+
+    studies: List[StudyExtraction]
